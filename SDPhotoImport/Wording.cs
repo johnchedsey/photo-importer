@@ -32,6 +32,32 @@ public static class Wording
         return $"about {s / 3600} h {s % 3600 / 60} min left";
     }
 
-    public static string Progress(ImportProgress p) =>
-        $"{p.Done:N0} transferred, {p.Total - p.Done:N0} remaining, {TimeLeft(p.TimeLeft)}";
+    public static string Progress(ImportProgress p, string verb = "transferred") =>
+        $"{p.Done:N0} {verb}, {p.Total - p.Done:N0} remaining, {TimeLeft(p.TimeLeft)}";
+
+    /// <summary>Title, subtitle and details for the result of a check.</summary>
+    public static (string Title, string Subtitle, List<string> Details) Checked(IReadOnlyList<CheckedFile> files)
+    {
+        int matched = files.Count(f => f.Status == CheckStatus.Match), rest = files.Count - matched;
+        var title = rest > 0 ? $"{matched:N0} of {Count(files.Count, "file")} confirmed on your PC"
+            : files.Count == 1 ? "The file is safely on your PC" : $"All {files.Count:N0} files are safely on your PC";
+        var subtitle = rest > 0 ? $"{Count(rest, "file")} on the card couldn't be confirmed" : "Every copy is identical to the original on the card";
+
+        var details = files.Where(f => f.Status == CheckStatus.Match).GroupBy(f => f.Copy!.Folder)
+            .Select(g => $"{Count(g.Count(), "file")} confirmed in {g.Key}").ToList();
+        void List(CheckStatus status, string heading)
+        {
+            var group = files.Where(f => f.Status == status).ToList();
+            if (group.Count == 0) return;
+            if (details.Count > 0) details.Add("");
+            details.Add($"{heading} ({group.Count:N0}):");
+            details.AddRange(group.Select(f => "   " + f.Source.Name + (f.Copy == null ? "" : $" (on the PC: {f.Copy.Name})")));
+        }
+        List(CheckStatus.Missing, "Not found on the PC. Moved, renamed or deleted since the import");
+        List(CheckStatus.Changed, "Different on the PC. Probably edited since the import");
+        List(CheckStatus.OnlineOnly, "Stored online only by OneDrive, so not checked");
+        List(CheckStatus.Unreadable, "Couldn't be read. Another program may be using it");
+        List(CheckStatus.NotImported, "Not imported yet");
+        return (title, subtitle, details);
+    }
 }

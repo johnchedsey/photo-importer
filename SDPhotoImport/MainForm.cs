@@ -39,11 +39,14 @@ public sealed class MainForm : Form
         Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, AccessibleName = "Details"
     };
 
-    readonly Button _import, _cancel, _close, _change, _openFolder, _delete, _checkAgain;
+    readonly Button _import, _cancel, _close, _change, _openFolder, _delete, _checkAgain, _verify, _copyMissing;
 
     string? _card;
-    List<MediaFile> _new = [];
-    ImportResult? _result;
+    List<MediaFile> _all = [], _new = [];
+    /// <summary>Files confirmed identical on the PC, either by the last import or by Verify.</summary>
+    List<PlannedCopy> _confirmed = [];
+    List<CheckedFile> _missing = [];
+    ImportSession? _unfinished;
     CancellationTokenSource? _running;
     bool _busy, _closeWhenDone;
 
@@ -58,8 +61,8 @@ public sealed class MainForm : Form
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);
-        ClientSize = new Size(620, 470);
-        MinimumSize = new Size(560, 430);
+        ClientSize = new Size(660, 500);
+        MinimumSize = new Size(640, 480);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = SystemColors.Window;
 
@@ -70,6 +73,8 @@ public sealed class MainForm : Form
         _openFolder = MakeButton("&Open folder", OpenFolder);
         _delete = MakeButton("&Delete from card...", async () => await DeleteAsync());
         _checkAgain = MakeButton("Check &again", async () => await ScanAsync(null));
+        _verify = MakeButton("&Verify", async () => await VerifyAsync());
+        _copyMissing = MakeButton("Copy &missing files", async () => await CopyMissingAsync());
 
         BuildLayout();
         Shown += async (_, _) => { Activate(); await ScanAsync(_card); };
@@ -92,7 +97,7 @@ public sealed class MainForm : Form
         _days.Columns.Add("Photos", 65, HorizontalAlignment.Right);
         _days.Columns.Add("Videos", 65, HorizontalAlignment.Right);
         _days.Columns.Add("Size", 80, HorizontalAlignment.Right);
-        _days.Columns.Add("", 235);
+        _days.Columns.Add("", 245);
         _days.ItemChecked += (_, _) => UpdateImportButton();
 
         _summary.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -160,44 +165,69 @@ public sealed class MainForm : Form
 
     async Task ScanAsync(string? card)
     {
+        if (_busy) return;
         _busy = true;
+        List<MediaFile> toResume = [];
         try
         {
-            _result = null;
+            _confirmed = [];
             ShowScreen("Looking for photos...", "", null, _close);
             var progress = new Progress<int>(n => { if (_busy) _subtitle.Text = $"{Wording.Count(n, "file")} found so far"; });
             var destination = _settings.Destination;
 
-            var (root, fresh, imported) = await Task.Run(() =>
+            var (root, all, fresh, unfinished) = await Task.Run(() =>
             {
+                var unfinished = ImportSession.Load(_dataFolder);
+                unfinished?.RemoveLeftovers();
                 var root = card ?? CardScanner.FindCard();
-                if (root == null || !CardScanner.LooksLikeCard(root)) return ((string?)null, new List<MediaFile>(), new List<MediaFile>());
-                var (fresh, imported) = ImportPlanner.SplitNew(CardScanner.Scan(root, progress), destination, _history);
-                return ((string?)root, fresh, imported);
+                if (root == null || !CardScanner.LooksLikeCard(root)) return ((string?)null, new List<MediaFile>(), new List<MediaFile>(), unfinished);
+                var all = CardScanner.Scan(root, progress);
+                return ((string?)root, all, ImportPlanner.SplitNew(all, destination, _history).New, unfinished);
             });
-            _card = root;
-            _new = fresh;
-            ShowSummary(imported.Count);
+            (_card, _all, _new, _unfinished) = (root, all, fresh, unfinished);
+            if (unfinished != null)
+            {
+                toResume = unfinished.FilesOn(fresh);
+                if (toResume.Count == 0 && unfinished.FilesOn(all).Count > 0) // it was finished after all
+                {
+                    ImportSession.Clear(_dataFolder);
+                    _unfinished = null;
+                }
+            }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             ShowScreen("The card couldn't be read", e.Message, null, _checkAgain, _close);
+            return;
         }
         finally { _busy = false; }
 
+        string? note = null;
+        if (toResume.Count > 0 && _unfinished!.AutoResume)
+        {
+            note = !_unfinished.Fits(_settings) ? "you changed where or how files are saved" : WhyNotImport(toResume);
+            if (note == null)
+            {
+                await RunImportAsync(toResume, _unfinished.Names(), _unfinished);
+                return;
+            }
+        }
+        ShowSummary(note == null ? null : $"Your last import didn't finish. It couldn't resume because {note}.");
     }
 
-    void ShowSummary(int imported)
+    void ShowSummary(string? note)
     {
         if (_card == null)
         {
             ShowScreen("No photo card found", "Insert a card, then choose Check again.", null, _checkAgain, _close);
             return;
         }
+        int imported = _all.Count - _new.Count;
         var already = imported > 0 ? $"{imported:N0} already imported" : "";
         if (_new.Count == 0)
         {
-            ShowScreen("No new photos on this card", already, null, _close, _checkAgain);
+            if (imported > 0) ShowScreen("No new photos on this card", already, null, _close, _verify, _checkAgain);
+            else ShowScreen("No new photos on this card", already, null, _close, _checkAgain);
             return;
         }
 
@@ -220,7 +250,9 @@ public sealed class MainForm : Form
         _days.EndUpdate();
 
         var subtitle = $"{Wording.Size(_new.Sum(f => f.Size))} on {_card}" + (already.Length > 0 ? $"   ({already})" : "");
-        ShowScreen(Wording.Media(_new, "new "), subtitle, _summary, _import, _close);
+        if (note != null) subtitle = note + "\n" + subtitle;
+        if (imported > 0) ShowScreen(Wording.Media(_new, "new "), subtitle, _summary, _import, _close, _verify);
+        else ShowScreen(Wording.Media(_new, "new "), subtitle, _summary, _import, _close);
         UpdateImportButton();
     }
 
@@ -263,58 +295,72 @@ public sealed class MainForm : Form
 
     void Warn(string message) => MessageBox.Show(this, message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
 
+    string? WhyNotImport(IEnumerable<MediaFile> files) => Importer.WhyNot(files, _settings.Destination);
+
     async Task ImportAsync()
     {
         if (_busy) return;
-        List<string> subfolders;
-        try { subfolders = _makeSubfolders.Checked ? ImportPlanner.ParseSubfolders(_subfolders.Text) : []; }
+        try { if (_makeSubfolders.Checked) ImportPlanner.ParseSubfolders(_subfolders.Text); }
         catch (FormatException e) { Warn(e.Message); return; }
 
         SaveOptions();
-        var destination = _settings.Destination;
-        if (!Directory.Exists(destination))
-        {
-            Warn($"This folder isn't available:\n{destination}\n\nReconnect the drive or choose another folder.");
-            return;
-        }
         var files = CheckedFiles();
-        long needed = files.Sum(f => f.Size);
-        if (Importer.FreeSpace(destination) is { } free && free < needed + 200L * 1024 * 1024)
-        {
-            Warn($"There isn't enough free space.\n\nNeeded: {Wording.Size(needed)}\nFree: {Wording.Size(free)}");
-            return;
-        }
+        if (WhyNotImport(files) is { } reason) { Warn($"The import can't start because {reason}."); return; }
+        // After a cancelled import, the remaining files still get the names they were going to have.
+        await RunImportAsync(files, _unfinished?.Fits(_settings) == true ? _unfinished.Names() : null, null);
+    }
 
+    async Task RunImportAsync(List<MediaFile> files, IReadOnlyDictionary<string, string>? promised, ImportSession? resuming)
+    {
+        var (destination, rename) = (_settings.Destination, _settings.Rename);
+        List<string> subfolders = [];
+        try { if (_settings.CreateSubfolders) subfolders = ImportPlanner.ParseSubfolders(_settings.Subfolders); }
+        catch (FormatException) { } // resuming with an unusable name typed since: leave the subfolders out
+
+        // When resuming, count what was transferred before the interruption too.
+        var remaining = files.Select(f => f.Key).ToHashSet();
+        var before = resuming?.FilesOn(_all).Where(f => !remaining.Contains(f.Key)).ToList() ?? [];
+        var verb = resuming != null ? "Resuming" : "Importing";
+
+        var result = await RunBusyAsync(verb + "...", "transferred", before.Count, before.Sum(f => f.Size), files.Count, (progress, cancel) =>
+        {
+            var plan = ImportPlanner.Plan(files, destination, rename, _history, promised);
+            return ImportSession.Track(_dataFolder, plan, destination, rename, resuming,
+                () => new Importer().Run(plan, subfolders, _history, progress, cancel));
+        }, e => new ImportResult { StoppedBecause = e.Message });
+
+        if (_closeWhenDone) Close();
+        else ShowFinished(result, files, before.Count);
+    }
+
+    /// <summary>Runs long work in the background with the progress screen showing.</summary>
+    async Task<T> RunBusyAsync<T>(string title, string verb, int doneBefore, long bytesBefore, int count,
+        Func<IProgress<ImportProgress>, CancellationToken, T> work, Func<Exception, T> onError)
+    {
         _busy = true;
         using var running = _running = new CancellationTokenSource();
         _cancel.Enabled = true;
         _bar.Value = 0;
-        ShowScreen("Importing...", $"0 transferred, {files.Count:N0} remaining", _bar, _cancel);
+        ShowScreen(title, $"{doneBefore:N0} {verb}, {count:N0} remaining", _bar, _cancel);
         KeepAwake(true);
         try
         {
             var progress = new Progress<ImportProgress>(p =>
             {
-                if (_running == null) return;
-                _subtitle.Text = Wording.Progress(p);
-                _bar.Value = p.BytesTotal == 0 ? 0 : (int)(1000 * p.BytesDone / p.BytesTotal);
+                if (_running != running) return;
+                long total = p.BytesTotal + bytesBefore;
+                _subtitle.Text = Wording.Progress(p with { Done = p.Done + doneBefore, Total = p.Total + doneBefore }, verb);
+                _bar.Value = total == 0 ? 0 : (int)(1000 * (p.BytesDone + bytesBefore) / total);
             });
-            bool rename = _rename.Checked;
-            _result = await Task.Run(() => new Importer().Run(
-                ImportPlanner.Plan(files, destination, rename, _history), subfolders, _history, progress, running.Token));
+            return await Task.Run(() => work(progress, running.Token));
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            _result = new ImportResult { StoppedBecause = e.Message };
-        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return onError(e); }
         finally
         {
             _running = null;
             _busy = false;
             KeepAwake(false);
         }
-        if (_closeWhenDone) Close();
-        else ShowFinished(_result, files.Count);
     }
 
     void CancelImport()
@@ -324,16 +370,24 @@ public sealed class MainForm : Form
         _running?.Cancel();
     }
 
-    void ShowFinished(ImportResult result, int planned)
+    void ShowFinished(ImportResult result, List<MediaFile> planned, int before)
     {
-        int done = result.Verified.Count;
+        _confirmed = result.Verified;
+        int done = _confirmed.Count;
+        var plannedKeys = planned.Select(f => f.Key).ToHashSet();
+        int others = _new.Count(f => !plannedKeys.Contains(f.Key));
+        _new = [.. _new.Except(result.Verified.Select(v => v.Source))];
+
         var lines = new List<string>();
         if (result.StoppedBecause != null) lines.Add(result.StoppedBecause);
-        if (done < planned) lines.Add($"{Wording.Count(planned - done, "file")} not imported. They're still on the card.");
+        if (done < planned.Count) lines.Add($"{Wording.Count(planned.Count - done, "file")} not imported. They're still on the card.");
+        if (result.StoppedBecause != null) lines.Add("Once that's fixed, put the card back in or choose Check again, and the import will carry on from here.");
         lines.AddRange(result.Failed.Select(f => $"{f.Name}: {f.Reason}"));
         if (lines.Count > 0 && done > 0) lines.Add("");
-        lines.AddRange(result.Verified.GroupBy(v => v.Folder).Select(g => $"{Wording.Count(g.Count(), "file")} in {g.Key}"));
-        if (done > 0)
+        lines.AddRange(_confirmed.GroupBy(v => v.Folder).Select(g => $"{Wording.Count(g.Count(), "file")} in {g.Key}"));
+        if (before > 0) lines.Add($"{Wording.Count(before, "file")} transferred before the interruption. Choose Verify to check everything together.");
+        if (others > 0) lines.Add($"{Wording.Count(others, "other new file")} on the card. Choose Check again to import.");
+        if (done > 0 && result.StoppedBecause == null)
         {
             lines.Add("");
             lines.Add($"Would you like to delete the {Wording.Count(done, "imported file")} from the card?");
@@ -345,14 +399,62 @@ public sealed class MainForm : Form
             : result.Failed.Count > 0 ? "Finished with problems"
             : "Import complete";
         var subtitle = done > 0 ? $"{Wording.Count(done, "file")} copied and checked against the card" : "Nothing was imported";
-        if (done > 0) ShowScreen(title, subtitle, _details, _close, _openFolder, _delete);
-        else ShowScreen(title, subtitle, _details, _close, _checkAgain);
         _delete.Enabled = true;
+        if (result.StoppedBecause != null) ShowScreen(title, subtitle, _details, _checkAgain, _close);
+        else if (done == 0) ShowScreen(title, subtitle, _details, _close, _checkAgain);
+        else ShowScreen(title, subtitle, _details, _close, others > 0 ? _checkAgain : _openFolder, _delete, _verify);
+    }
+
+    async Task VerifyAsync()
+    {
+        if (_busy) return;
+        var (files, destination) = (_all, _settings.Destination);
+        string? problem = null;
+        var results = await RunBusyAsync<List<CheckedFile>?>("Verifying...", "checked", 0, 0, files.Count, (progress, cancel) =>
+        {
+            try { return CardChecker.Check(files, destination, _history, progress, cancel); }
+            catch (OperationCanceledException) { return null; }
+        }, e => { problem = e.Message; return null; });
+
+        if (_closeWhenDone) { Close(); return; }
+        if (problem != null) { ShowScreen("The files couldn't be checked", problem, null, _checkAgain, _close); return; }
+        if (results == null) { await ScanAsync(_card); return; }
+
+        _confirmed = [.. results.Where(r => r.Status == CheckStatus.Match).Select(r => r.Copy!)];
+        _missing = [.. results.Where(r => r.Status == CheckStatus.Missing)];
+        var (title, subtitle, lines) = Wording.Checked(results);
+        if (_confirmed.Count > 0)
+        {
+            lines.Add("");
+            lines.Add($"Would you like to delete the {Wording.Count(_confirmed.Count, "confirmed file")} from the card?");
+        }
+        _details.Lines = [.. lines];
+        _delete.Enabled = true;
+        var buttons = new List<Button> { _close };
+        if (_missing.Count > 0) buttons.Add(_copyMissing);
+        else if (_confirmed.Count > 0) buttons.Add(_openFolder);
+        if (_confirmed.Count > 0) buttons.Add(_delete);
+        ShowScreen(title, subtitle, _details, [.. buttons]);
+    }
+
+    async Task CopyMissingAsync()
+    {
+        if (_busy) return;
+        var files = _missing.Select(m => m.Source).ToList();
+        if (WhyNotImport(files) is { } reason) { Warn($"The files can't be copied because {reason}."); return; }
+
+        // Give each file its old name back where possible.
+        var names = new Dictionary<string, string>();
+        foreach (var file in files)
+            if (_history.Find(file)?.Path is { } path) names[file.Key] = Path.GetFileName(path);
+        try { _history.Forget(files); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Warn(e.Message); return; }
+        await RunImportAsync(files, names, null);
     }
 
     void OpenFolder()
     {
-        var folders = _result!.Verified.Select(v => v.Folder).Distinct().ToList();
+        var folders = _confirmed.Select(v => v.Folder).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var folder = folders.Count == 1 ? folders[0] : _settings.Destination;
         try { Process.Start(new ProcessStartInfo(folder) { UseShellExecute = true })?.Dispose(); }
         catch (System.ComponentModel.Win32Exception e) { Warn(e.Message); }
@@ -360,19 +462,19 @@ public sealed class MainForm : Form
 
     async Task DeleteAsync()
     {
-        if (_busy || _result is not { Verified.Count: > 0 } result) return;
-        int count = result.Verified.Count;
+        if (_busy || _confirmed.Count == 0) return;
+        var files = _confirmed;
         _busy = true; // a newly inserted card must not replace this screen while the question is open
         try
         {
             var answer = MessageBox.Show(this,
-                $"Do you really want to delete {Wording.Count(count, "file")} from the card?\n\nThis can't be undone.",
+                $"Do you really want to delete {Wording.Count(files.Count, "file")} from the card?\n\nThis can't be undone.",
                 "Delete from card", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (answer != DialogResult.Yes) return;
 
             _delete.Enabled = _close.Enabled = false;
-            var progress = new Progress<int>(n => { if (_busy) _subtitle.Text = $"Deleted {n:N0} of {count:N0}"; });
-            var deletion = await Task.Run(() => Importer.DeleteFromCard(result.Verified, progress));
+            var progress = new Progress<int>(n => { if (_busy) _subtitle.Text = $"Deleted {n:N0} of {files.Count:N0}"; });
+            var deletion = await Task.Run(() => Importer.DeleteFromCard(files, progress));
 
             var lines = new List<string>();
             if (deletion.Protected > 0)
@@ -393,6 +495,7 @@ public sealed class MainForm : Form
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         base.OnFormClosing(e);
+        if (e.CloseReason == CloseReason.WindowsShutDown) return; // an interruption: resume next time
         if (_running == null)
         {
             SaveOptions();

@@ -22,6 +22,9 @@ public sealed record DeleteResult(int Deleted, int Protected, List<FileProblem> 
 
 public sealed class Importer
 {
+    /// <summary>OneDrive ignores .tmp files, so it won't start uploading a half-finished copy.</summary>
+    public const string TempSuffix = ".importing.tmp";
+
     const int BufferSize = 1024 * 1024;
     const FileOptions NoBuffering = (FileOptions)0x20000000; // FILE_FLAG_NO_BUFFERING
 
@@ -37,6 +40,16 @@ public sealed class Importer
     {
         try { return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(destination))!).AvailableFreeSpace; }
         catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>Returns the reason an import can't start, worded to follow "because", or null if it can.</summary>
+    public static string? WhyNot(IEnumerable<MediaFile> files, string destination, Func<string, long?>? freeSpace = null)
+    {
+        if (!Directory.Exists(destination)) return "the save folder isn't available";
+        long needed = files.Sum(f => f.Size) + 200L * 1024 * 1024; // leave a little room for everything else
+        return (freeSpace ?? FreeSpace)(destination) is { } free && free < needed
+            ? $"there isn't enough free space ({Wording.Size(needed)} needed, {Wording.Size(free)} free)"
+            : null;
     }
 
     public ImportResult Run(IReadOnlyList<PlannedCopy> plan, IReadOnlyList<string> subfolders, ImportHistory history,
@@ -64,9 +77,9 @@ public sealed class Importer
                 Directory.CreateDirectory(item.Folder);
                 foreach (var name in subfolders) Directory.CreateDirectory(Path.Combine(item.Folder, name));
 
-                CopyVerified(item, bytes => Report(finishedBytes + bytes, false), cancel);
+                var hash = CopyVerified(item, bytes => Report(finishedBytes + bytes, false), cancel);
                 result.Verified.Add(item);
-                history.Add(item);
+                history.Add(item, hash);
             }
             catch (OperationCanceledException)
             {
@@ -98,10 +111,10 @@ public sealed class Importer
         return null;
     }
 
-    void CopyVerified(PlannedCopy item, Action<long> onBytes, CancellationToken cancel)
+    /// <summary>Returns the file's SHA-256 fingerprint.</summary>
+    string CopyVerified(PlannedCopy item, Action<long> onBytes, CancellationToken cancel)
     {
-        // OneDrive ignores .tmp files, so it won't start uploading a half-finished copy.
-        var temp = item.Destination + ".importing.tmp";
+        var temp = item.Destination + TempSuffix;
         try
         {
             var cardHash = Copy(item.Source, temp, onBytes, cancel);
@@ -111,6 +124,7 @@ public sealed class Importer
 
             File.SetLastWriteTimeUtc(temp, item.Source.ModifiedUtc);
             File.Move(temp, item.Destination, overwrite: false);
+            return Convert.ToHexString(cardHash);
         }
         catch
         {
@@ -139,7 +153,7 @@ public sealed class Importer
     }
 
     /// <summary>Hashes a file, asking Windows to read it from the drive and not from memory.</summary>
-    static byte[] HashFromDisk(string path, CancellationToken cancel)
+    internal static byte[] HashFromDisk(string path, CancellationToken cancel)
     {
         try { return Hash(path, NoBuffering, cancel); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)

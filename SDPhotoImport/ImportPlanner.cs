@@ -15,6 +15,8 @@ public static class ImportPlanner
 
     static readonly EnumerationOptions AllFiles = new() { AttributesToSkip = 0 };
 
+    public static bool IsOnlineOnly(FileInfo file) => (file.Attributes & OnlineOnly) != 0;
+
     public static string DayName(DateOnly day) => day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
 
     public static string DayFolder(string destination, DateOnly day) => Path.Combine(destination, DayName(day));
@@ -34,16 +36,26 @@ public static class ImportPlanner
             var sizesOnCard = unknown.CountBy(f => f.Size).ToDictionary();
             foreach (var file in unknown)
             {
-                // Each file on the PC can account for only one file on the card.
-                int match = existing.FindIndex(e => IsSamePhoto(file, e, sizesOnCard[file.Size] == 1));
-                if (match >= 0) existing.RemoveAt(match);
-                (match >= 0 ? imported : fresh).Add(file);
+                var match = TakeSamePhoto(file, existing, sizesOnCard[file.Size] == 1);
+                (match != null ? imported : fresh).Add(file);
             }
         }
         return (fresh, imported);
     }
 
-    static List<FileInfo> ExistingFiles(string folder) =>
+    /// <summary>
+    /// Finds the PC copy of a file and takes it off the list, since each can account for only one file on the card.
+    /// </summary>
+    public static FileInfo? TakeSamePhoto(MediaFile file, List<FileInfo> existing, bool sizeIsUnique)
+    {
+        int match = existing.FindIndex(e => IsSamePhoto(file, e, sizeIsUnique));
+        if (match < 0) return null;
+        var found = existing[match];
+        existing.RemoveAt(match);
+        return found;
+    }
+
+    public static List<FileInfo> ExistingFiles(string folder) =>
         Directory.Exists(folder) ? [.. new DirectoryInfo(folder).EnumerateFiles("*", AllFiles)] : [];
 
     static bool IsSamePhoto(MediaFile file, FileInfo existing, bool sizeIsUnique)
@@ -51,22 +63,30 @@ public static class ImportPlanner
         if (existing.Length != file.Size
             || !existing.Extension.Equals(Path.GetExtension(file.Path), StringComparison.OrdinalIgnoreCase)) return false;
         // Without a date to compare, trust an exact size match only if no other file on the card shares it.
-        if (file.DateFromFile || (existing.Attributes & OnlineOnly) != 0) return sizeIsUnique;
+        if (file.DateFromFile || IsOnlineOnly(existing)) return sizeIsUnique;
         try { return CaptureDate.Read(existing.FullName) == file.Taken; }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
     }
 
     /// <summary>Decides the folder and name for each file. Never returns a path that already exists.</summary>
-    public static List<PlannedCopy> Plan(
-        IEnumerable<MediaFile> files, string destination, bool rename, ImportHistory history)
+    /// <param name="promised">Names files should get if they're still free, by file key. Used when resuming.</param>
+    public static List<PlannedCopy> Plan(IEnumerable<MediaFile> files, string destination, bool rename,
+        ImportHistory history, IReadOnlyDictionary<string, string>? promised = null)
     {
+        promised ??= new Dictionary<string, string>();
         var plan = new List<PlannedCopy>();
         foreach (var day in files.GroupBy(f => f.Day).OrderBy(g => g.Key))
         {
             var folder = DayFolder(destination, day.Key);
             var taken = new HashSet<string>(ExistingFiles(folder).Select(f => f.Name), StringComparer.OrdinalIgnoreCase);
+            var keep = day.Select(f => (File: f, Name: promised.GetValueOrDefault(f.Key)))
+                .Where(k => k.Name != null && taken.Add(k.Name))
+                .ToDictionary(k => k.File, k => k.Name!);
+
             int number = rename ? HighestNumber(folder, day.Key, history) : 0;
+            foreach (var name in keep.Values)
+                if (ParseNumber(name) is var (d, n) && d == day.Key) number = Math.Max(number, n);
 
             // A raw file and JPEG of one shot sit side by side with the same base name, and share a number.
             var shots = day
@@ -76,9 +96,14 @@ public static class ImportPlanner
 
             foreach (var shot in shots)
             {
-                number++;
+                if (!shot.All(keep.ContainsKey)) number++;
                 foreach (var file in shot.OrderBy(f => f.Name, StringComparer.OrdinalIgnoreCase))
                 {
+                    if (keep.TryGetValue(file, out var kept))
+                    {
+                        plan.Add(new PlannedCopy(file, folder, kept));
+                        continue;
+                    }
                     var name = rename
                         ? $"{DayName(day.Key)} {number:000}{Path.GetExtension(file.Path)}"
                         : file.Name;

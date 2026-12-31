@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace SDPhotoImport;
 
 public enum MediaKind { Photo, Video }
@@ -8,6 +10,9 @@ public sealed record MediaFile(string Path, long Size, DateTime ModifiedUtc, Dat
 {
     public string Name => System.IO.Path.GetFileName(Path);
     public DateOnly Day => DateOnly.FromDateTime(Taken);
+
+    /// <summary>Identifies the file whichever drive letter or folder the card gives it.</summary>
+    public string Key => string.Create(CultureInfo.InvariantCulture, $"{Name}|{Size}|{Taken:yyyy-MM-ddTHH:mm:ss.fffffff}");
 }
 
 public static class CardScanner
