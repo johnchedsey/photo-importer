@@ -1,0 +1,37 @@
+# SD Photo Import
+
+A small Windows app that opens when you insert a memory card, copies new photos into `yyyy-mm-dd` folders, then offers to clear the card.
+
+- Shows new photos by day, and skips ones you've already imported
+- Renames files to `yyyy-mm-dd 001`, `002` and so on (optional)
+- Creates subfolders for edits in each date folder (optional)
+- Shows files transferred, files remaining and time left
+- Asks before deleting anything from the card
+
+## Build
+Needs Windows and the .NET 10 SDK. Run in this folder:
+
+    dotnet test SDPhotoImport.Tests
+    dotnet publish SDPhotoImport -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -p:DebugType=none -o publish
+
+## Install
+Build first, then run:
+
+    powershell -ExecutionPolicy Bypass -File .\install.ps1
+
+Then choose **Import photos (SD Photo Import)** in both of these places. Which one Windows uses depends on the card and reader.
+
+- **Settings > Bluetooth & devices > AutoPlay**, under **Memory card**
+- **Control Panel > AutoPlay**, under **Pictures** (click **Save** afterwards)
+
+If it isn't listed, run the installer again with `-AllUsers` in an administrator terminal.
+
+To remove the app, run `uninstall.ps1` the same way.
+
+## Good to know
+- Photos are dated from EXIF. Videos, and photos without EXIF, use the file's own time.
+- A second transfer on the same day goes in the same folder and continues the numbering, even if you've deleted some of the earlier photos.
+- Every copy is read back and compared with the card. Only files that passed can be deleted from the card.
+- Photos protected in the camera are never deleted.
+- Uninstalling another photo app can clear the **Pictures** choice in AutoPlay. Set it again if the app stops opening.
+- Settings and the list of imported photos are in `%APPDATA%\SDPhotoImport`. Delete `history.txt` there to have old photos offered again.
