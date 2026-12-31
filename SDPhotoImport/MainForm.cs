@@ -57,7 +57,7 @@ public sealed class MainForm : Form
         _settings = Settings.Load(dataFolder);
         _history = new ImportHistory(dataFolder);
 
-        Text = "SD Photo Import";
+        Text = $"SD Photo Import v{Application.ProductVersion}"; // from Directory.Build.props
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);

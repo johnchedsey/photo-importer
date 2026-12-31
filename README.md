@@ -48,5 +48,21 @@ It won't resume by itself if you cancelled or closed the import, changed where o
 - Uninstalling another photo app can clear the **Pictures** choice in AutoPlay. Set it again if the app stops opening.
 - Settings and the list of imported photos are in `%APPDATA%\SDPhotoImport`. Delete `history.txt` there to have old photos offered again.
 
+## Versioning
+SD Photo Import uses [semantic versioning](https://semver.org/), `MAJOR.MINOR.PATCH`, kept in one place: `<Version>` in `Directory.Build.props`. The app shows it in its title bar, and it is in the exe's file properties.
+
+- **PATCH** (1.1.0 → 1.1.1): bug fixes and small tweaks that add nothing new
+- **MINOR** (1.1.1 → 1.2.0): new features or settings; PATCH goes back to 0
+- **MAJOR** (1.2.0 → 2.0.0): changes that break existing settings or import history files, or a major redesign
+
+Every commit that changes app code (anything under `SDPhotoImport/`) bumps the version, and each new version is tagged `vX.Y.Z`. Two git hooks in `.githooks/` do the checking and tagging; turn them on once per clone:
+
+```bash
+git config core.hooksPath .githooks   # pre-commit: refuse code changes without a version bump
+git config push.followTags true       # post-commit tags vX.Y.Z; this pushes the tags too
+```
+
+Docs-only and test-only commits don't need a bump.
+
 ## License
 [MIT](LICENSE)
