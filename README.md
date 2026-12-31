@@ -35,3 +35,6 @@ To remove the app, run `uninstall.ps1` the same way.
 - Photos protected in the camera are never deleted.
 - Uninstalling another photo app can clear the **Pictures** choice in AutoPlay. Set it again if the app stops opening.
 - Settings and the list of imported photos are in `%APPDATA%\SDPhotoImport`. Delete `history.txt` there to have old photos offered again.
+
+## License
+[MIT](LICENSE)
